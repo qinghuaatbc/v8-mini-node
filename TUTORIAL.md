@@ -93,6 +93,15 @@ v8::Local<v8::Context> context = v8::Context::New(isolate, nullptr, global);
 
 ## 第二部分:main.cc 逐段精读
 
+> **注意:这一部分讲的是项目早期的版本**——只有一个全局
+> `tcp_server`/`on_connection`,还没有 `ListenServer`、没有
+> `child_process`、没有 WebSocket/MQTT。选择保留这个早期版本作为
+> 精读对象,是因为它更短、更适合先把"C 回调怎么安全跳回 JS"这个
+> 核心机制讲透,不被后来的多 server 状态、子进程管道这些额外复杂度
+> 分散注意力。**项目后来的演进——为什么单一全局状态不够用、又多踩了
+> 哪些坑——见第四部分**,读完第二部分的基础机制后再看第四部分会更
+> 容易懂"为什么要这样改"。
+
 ### 2.1 数据结构设计(`main.cc:24-50`)
 
 ```cpp
@@ -726,6 +735,301 @@ Buffer/URLSearchParams` 这八样,一个都不多。如果 Oak 改用类似 QML
 两边没有安全边界的需求,所以能放心用反射自动暴露、图开发省事。
 V8 嵌入到 Oak 这种"要跑不知道谁写的 driver 代码"的场景里,安全边界
 必须精确到每个函数,手动注册的"啰嗦"，恰恰是它的价值所在。
+
+---
+
+## 第四部分:后续新增的四块代码
+
+第二部分逐段读的 `main.cc` 是这个项目早期的版本——只有一个全局
+`tcp_server`、没有子进程、没有 WebSocket/MQTT。项目后来又长了四块
+东西,而且每一块都在真实调试中挖出过一个真 bug,值得单独讲清楚,
+因为它们比前面的 `setTimeout`/TCP 例子更能体现"写嵌入式 V8 代码时,
+容易在哪里出错"。
+
+### 4.1 从"一个全局 server"到 `ListenServer`:多服务器重构
+
+第二部分 2.5 节读到的 `TcpListen`/`OnNewConnection` 用的是
+`state->tcp_server`、`state->on_connection` 这种**单一全局变量**。
+这在只有一个 TCP server 的时候没问题,但项目一旦想同时跑
+HTTP server(`http.js`)和 WebSocket server(`modules/websocket.js`)
+——两者都是 `net.createServer(...).listen(port)`——问题就暴露了:
+第二个 `.listen()` 调用会**直接覆盖**第一个 server 的
+`on_connection`/`on_data`/`on_close`,因为它们全局只有一份。
+
+这不是理论推演,是用真实的 `curl` 测出来的:先起 HTTP server,再起
+WebSocket server,回头再 `curl` 第一个 HTTP server,直接没有任何响应
+——第一个 server 的回调已经被第二个 server 的 `listen()` 悄悄换掉了。
+
+修复方式是把"一个 server 该有的状态"从 `HostState` 里搬进一个新结构体:
+
+```cpp
+struct ListenServer {
+  uv_tcp_t handle;
+  int id;
+  v8::Global<v8::Function> on_connection;
+  v8::Global<v8::Function> on_data;
+  v8::Global<v8::Function> on_close;
+};
+
+struct ClientConn {
+  uv_tcp_t handle;
+  int id;
+  ListenServer* server;   // 新增:这个连接是哪个 server 接受的
+};
+```
+
+`HostState` 相应地从"一个 server" 变成"一张 server 表":
+
+```cpp
+std::map<int, ListenServer*> servers;
+int next_server_id = 1;
+```
+
+`_tcpListen` 现在返回一个 **server id**(不只是"注册监听"这一件事了),
+`_onTcpData`/`_onTcpClose` 也多了一个"这是给哪个 server 注册回调"的
+第一参数。`net.js` 里能看到 JS 侧怎么用这个 id(`net.js:47-77`):
+
+```js
+server.listen = function (port) {
+  const serverId = _tcpListen(port, (id) => { ... });
+  _onTcpData(serverId, (id, bytes) => { ... });
+  _onTcpClose(serverId, (id) => { ... });
+  return server;
+};
+```
+
+`ClientConn` 里新增的 `server` 指针是关键——`OnRead`/`CloseClient`
+不再往一个全局的 `state->on_data` 发消息,而是 `client->server->on_data`,
+这样两个 server 的数据流才不会互相串。**这条经验和 2.5 节讲的
+"为什么 `WriteRequest` 必须 `new` 在堆上"是同一类问题的另一种表现**:
+只要一份状态可能同时被"多个逻辑上独立的东西"共用,就必须让每个
+使用者拿到自己独立的一份,而不是共享一个全局槽位。
+
+### 4.2 TCP 字节化:字符串为什么会腐蚀二进制数据
+
+第二部分的 `OnRead`/`TcpWrite` 示例代码(旧版本)直接把收到的字节
+`v8::String::NewFromUtf8` 成了字符串。这在 `print`/简单的 echo
+server 上没问题,但 WebSocket 帧的长度字段、掩码 key,以及 MQTT 的
+"Remaining Length" 变长整数,都是**任意字节值**,不保证是合法 UTF-8
+——一旦被当字符串解码再重新编码,字节就变了。
+
+修好之后,`OnRead` 不再造字符串,而是造一个真正的 `Uint8Array`:
+
+```cpp
+v8::Local<v8::ArrayBuffer> array_buffer = v8::ArrayBuffer::New(isolate, nread);
+std::memcpy(array_buffer->GetBackingStore()->Data(), buf->base, nread);
+v8::Local<v8::Uint8Array> data_array = v8::Uint8Array::New(array_buffer, 0, nread);
+```
+
+`net.js` 把这个原始 `Uint8Array` 包成真正的 `Buffer`
+(`Buffer.from(bytes)`,`net.js:69`),而不是直接暴露给用户代码。
+写方向同理:`toBytes()`(`net.js:27-29`)在**唯一一个位置**做
+字符串→字节的转换,这样上层代码(`http.js` 拼 header、WebSocket 拼
+握手响应)可以继续写 `socket.write("some string")`,而处理二进制帧
+的代码(`websocket.js`/`mqtt.js`)则完全不调用任何字符串方法,
+直接操作字节。
+
+这条 bug 还牵连出另一个真实故障:`http.js` 原本拿**解码后字符串的
+`.length`** 去跟 HTTP 头里的 `Content-Length`(一个**字节数**)比较
+——用一个包含中文的 `curl -d` 请求体测试时直接卡死,因为字符串长度
+（按 UTF-16 code unit 数)和字节长度对不上,永远等不到"应该已经收满"
+的那一刻。两个 bug 根子相同(字符串长度 ≠ 字节长度),一次性一起修。
+
+### 4.3 `child_process`:真正的子进程,两个真实 bug
+
+`child_process.js` + `main.cc` 的 `ChildProcess`/`Spawn` 用 libuv 的
+`uv_spawn` 起一个真正的 OS 子进程,`stdin`/`stdout`/`stderr` 各是一个
+`uv_pipe_t`。这一块是目前项目里 libuv API 用得最"重"的一块,也踩出了
+两个都靠真实跑起来的进程才发现的 bug。
+
+**Bug 1:管道方向搞反。** libuv 的 `UV_READABLE_PIPE`/
+`UV_WRITABLE_PIPE` 描述的是**子进程自己视角下**这根管道的方向,不是
+父进程(我们)的视角。第一版代码是按"我们"的视角写的——我们要往
+stdin **写**,所以标成 `WRITABLE`;我们要从 stdout **读**,所以标成
+`READABLE`——这正好反了:
+
+```cpp
+// main.cc:1123-1142,注释里记录了这次真实调试
+uv_stdio_container_t stdio[3];
+stdio[0].flags = static_cast<uv_stdio_flags>(UV_CREATE_PIPE | UV_READABLE_PIPE);  // 子进程读它自己的 stdin
+stdio[0].data.stream = reinterpret_cast<uv_stream_t*>(&child->stdin_pipe);
+stdio[1].flags = static_cast<uv_stdio_flags>(UV_CREATE_PIPE | UV_WRITABLE_PIPE);  // 子进程写它自己的 stdout
+stdio[1].data.stream = reinterpret_cast<uv_stream_t*>(&child->stdout_pipe);
+stdio[2].flags = static_cast<uv_stdio_flags>(UV_CREATE_PIPE | UV_WRITABLE_PIPE);  // 子进程写它自己的 stderr
+stdio[2].data.stream = reinterpret_cast<uv_stream_t*>(&child->stderr_pipe);
+```
+
+写反的那一版没有在 `uv_spawn` 这一步报错——管道本身建得"看起来"
+完全正常,直到后面对 stdout 调用 `uv_read_start` 才当场失败,报
+`ENOTCONN`("socket is not connected")。是先加了临时的
+`fprintf(stderr, "[DEBUG] ...")` 在 `Spawn`/`OnChildExit`/管道回调
+里,定位到具体是哪一步失败之后,才确认是方向反了,而不是靠猜。
+
+**Bug 2:`exit` 事件和管道读取之间的竞态。** 第一版代码是
+`uv_spawn` 的 `exit_cb`(子进程真正退出时触发)一fire,就立刻通知 JS
+并关掉三个管道。但一个短命的子进程(比如 `echo hello`)完全可能
+**先退出、libuv 才有空去读它写到 stdout 管道里的数据**——用真实的
+`echo` 测试,现象就是:`exit` 事件的退出码是对的(`0`),但
+`stdout` 的 `'data'` 事件**完全没有触发过**,输出就这么丢了。
+
+修复思路是把"进程退出"和"两个管道各自读到 EOF"当成**三个独立、
+时间点不确定谁先谁后**的信号,只有三个都发生了才真正告诉 JS:
+
+```cpp
+// main.cc:1006-1033
+void MaybeFinishChild(ChildProcess* child, v8::Isolate* isolate) {
+  if (!child->process_exited || !child->stdout_eof || !child->stderr_eof) return;
+  // ... 三个条件都满足,才真正 CallJS(..., child->on_exit, ...)
+  //     并 uv_close 四个 handle(process + 三个 pipe)
+}
+```
+
+`OnChildExit`(进程退出)和 `OnChildPipeData` 的 `nread < 0` 分支
+（某个管道读到 EOF)都只是把自己那一个 flag 置位,然后调用同一个
+`MaybeFinishChild` 去检查"是不是三个都齐了"——这是**同一个事件等待
+多个独立异步完成信号**的标准写法,`Promise.all` 在 JS 里做的是同一件
+事,只是这里没有 `Promise` 可用,得自己拿几个 `bool` 手动攒。
+
+`OnChildPipeData` 还有个小的 C++ 技巧值得一提——`stdout`/`stderr`
+两条管道除了"往哪个字段写 EOF 标记""调用哪个回调"之外,处理逻辑
+完全一样,所以用**成员指针**(`v8::Global<v8::Function> ChildProcess::*`)
+把"该往哪个字段写"当参数传进去,一份实现服务两条管道
+（`main.cc:1044-1079`),没有复制粘贴两份几乎相同的函数。
+
+### 4.4 WebSocket(RFC 6455):握手是一次性 HTTP,帧是纯字节
+
+`modules/websocket.js` 分两个阶段,和真实浏览器发起 WebSocket 连接
+的过程完全对应:
+
+**阶段一:握手**,本质上就是一次普通 HTTP 请求/响应,只是响应码是
+`101` 而不是 `200`。核心是算出 `Sec-WebSocket-Accept`:
+
+```js
+// modules/websocket.js:96-99
+function computeAcceptKey(clientKey) {
+  const digestBytes = _cryptoSha1Bytes(_utf8ToBytes(clientKey + WS_MAGIC_GUID));
+  return base64Encode(digestBytes);
+}
+```
+
+`WS_MAGIC_GUID`(`258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)是 RFC 6455
+里写死的一个常量,不是密钥——它存在的唯一目的是让服务器"证明"自己
+真的理解 WebSocket 协议(客户端可以验证服务器不是随便哪个不懂协议
+的 HTTP server 蒙对了响应)。`_cryptoSha1Bytes` 是专门为这里新增的
+一个原生函数——项目已有的 `crypto.js`(内置模块)只暴露了 SHA-256、
+而且返回十六进制字符串,这里需要 SHA-1 的**原始字节**去 base64,
+所以直接调原生函数,没有为了这一处用途去改 `crypto.js` 的公开接口。
+
+`base64Encode` 是手写的(`modules/websocket.js:67-86`)——项目的沙箱
+里没有 `btoa()`(它是浏览器/Web API,不是 ECMAScript 语言本身自带的,
+这也是为什么 `eval()` 能直接用而 `btoa()` 不能:前者是语言规范,后者
+是平台另外加的)。
+
+**阶段二:帧解析**,纯字节操作,和字符串完全无关:
+
+```js
+// modules/websocket.js:107-142(节选)
+function tryParseFrame(buf) {
+  if (buf.length < 2) return null;
+  const b0 = buf[0];
+  const b1 = buf[1];
+  const opcode = b0 & 0x0f;
+  const masked = (b1 & 0x80) !== 0;
+  let len = b1 & 0x7f;
+  // len === 126 / 127 时,长度字段扩展成 2 字节 / 8 字节(省略)
+  ...
+  if (buf.length < offset + len) return null; // payload 还没收全
+  let payload = buf.slice(offset, offset + len);
+  if (masked) {
+    const unmasked = Buffer.alloc(len);
+    for (let i = 0; i < len; i++) unmasked[i] = payload[i] ^ maskKey[i % 4];
+    payload = unmasked;
+  }
+  return { opcode, payload, rest: buf.slice(offset + len) };
+}
+```
+
+三个细节值得注意:
+
+1. **`return null` 而不是抛错**——TCP 是流,一次 `'data'` 回调里的
+   `chunk` 完全可能只包含半个帧(长度字段都没收全)。`tryParseFrame`
+   遇到数据不够就直接说"还不知道",调用方(`createServer` 里的
+   `while ((frame = tryParseFrame(pending)))` 循环)下次有新数据再重试
+   ——这和 `http.js`、`mqtt.js` 判断"body 是否收全"用的是同一个思路。
+2. **客户端→服务器的帧必须掩码,服务器→客户端的帧不掩码**——这是
+   RFC 6455 写死的规则(防止某些恶意页面精心构造字节序列去污染
+   共享代理缓存),`tryParseFrame` 解掩码、`encodeFrame` 从不加掩码,
+   两个函数的不对称完全是照抄协议本身的不对称。
+3. **`masked`/`maskKey`/`len` 全部是从原始字节位运算出来的**——如果
+   这里收到的 `buf` 是之前版本那种 UTF-8 解码过的字符串,`buf[0]`
+   这种按索引取字节的写法就完全对不上了,这正是 4.2 节字节化重构
+   为什么是 WebSocket 能实现的**前提条件**,不是顺便做的。
+
+### 4.5 MQTT 3.1.1:一个不需要任何新原生绑定的协议
+
+`modules/mqtt.js` 是四个新增模块里最"便宜"的一个——**零新增 C++**。
+原因很直接:MQTT 的报文格式就是"一个字节的包类型 + 一个变长整数
+表示剩余长度 + 若干 2 字节长度前缀的字符串/原始字节",全部能用项目
+已有的 `net`(字节)+ `buffer`(`Buffer.alloc`/`slice`/`set`)+
+`_utf8ToBytes`/`_bytesToUtf8` 搭出来,协议本身不需要任何加密握手
+（这点和 WebSocket 的 SHA-1 步骤正好相反)。
+
+**"Remaining Length" 变长整数编码**,是这个模块里最值得读的一段
+（`modules/mqtt.js:58-85`),思路和 UTF-8 多字节编码是同一类想法
+（"最高位是延续标志,值分散在每个字节的低 7 位里"),但具体位布局是
+MQTT 自己定义的,和 UTF-8 无关:
+
+```js
+function encodeRemainingLength(length) {
+  const bytes = [];
+  do {
+    let byte = length % 128;
+    length = Math.floor(length / 128);
+    if (length > 0) byte |= 0x80;   // 还有后续字节,置最高位
+    bytes.push(byte);
+  } while (length > 0);
+  return Buffer.from(bytes);
+}
+```
+
+`topicMatches`(`modules/mqtt.js:210-221`)实现了真实的 `+`/`#`
+通配符规则——`+` 匹配恰好一层,`#` 匹配这一层及之后所有层:
+
+```js
+function topicMatches(filter, topic) {
+  const filterParts = filter.split("/");
+  const topicParts = topic.split("/");
+  for (let i = 0; i < filterParts.length; i++) {
+    const part = filterParts[i];
+    if (part === "#") return true;
+    if (i >= topicParts.length) return false;
+    if (part === "+") continue;
+    if (part !== topicParts[i]) return false;
+  }
+  return filterParts.length === topicParts.length;
+}
+```
+
+`createBroker()` 的路由逻辑(`modules/mqtt.js:223-269`)本身很短:
+每个 socket 对应一个 `{ clientId, subscriptions }`,收到 `PUBLISH`
+时遍历所有其他客户端,`topicMatches` 命中就转发。整个 broker 没有
+维护任何"主题树"之类的索引结构——客户端数量和订阅数量都很小的场景
+下,线性扫描足够了,这也是这个模块愿意承认的"偷懒"之一。
+
+用来验证这个模块的,是一个手写的 Python 测试脚本(不是项目自带
+代码,单独写的两个 socket 连接):一个订阅 `sensors/+/temperature`,
+另一个往 `sensors/kitchen/temperature` 发一条带中文的 payload——
+验证了通配符匹配和多字节 UTF-8 payload 都字节级别精确。
+
+### 4.6 这四块新代码分别对应真实 Node 的什么
+
+| 本项目新增 | 真实 Node |
+|---|---|
+| `ListenServer`(每个 server 独立状态) | Node 的 `net.Server` 内部本来就是每个实例自己的 C++ 句柄——本项目早期"一个全局 server"反而是偷懒之后才补的功课 |
+| TCP 字节化(`Uint8Array`/`Buffer`) | Node 的 `net.Socket` 从来就是按字节工作的(`'data'` 事件默认给 `Buffer`,除非手动 `setEncoding`)——本项目一开始图简单直接给字符串,是反过来的弯路 |
+| `child_process`(`uv_spawn` + 三条管道) | Node 的 `child_process.spawn()`,同样是 libuv 的 `uv_spawn` 在底层做的事——Node 自己的 C++ 层也要处理同样的 exit/pipe-EOF 时序问题 |
+| `modules/websocket.js` | 真实的 `ws` npm 包——同样是纯 JS 实现,建在 Node 的 `net`/`crypto`/`Buffer` 之上,不是 Node 核心内置的一部分 |
+| `modules/mqtt.js` | 真实的 `aedes`/`mosquitto` 之类的 MQTT broker 实现——同样不是任何语言运行时"自带"的东西,纯粹是协议解析 + 转发逻辑 |
 
 ---
 

@@ -105,6 +105,24 @@ nothing borrowed from Node's own source.
 ./build/v8_mini_node ./some/script.js                                 # run a real file (require() works)
 ```
 
+## Testing
+
+```sh
+./test.sh   # after ./build.sh - a smoke test, not a full suite
+```
+
+Runs a handful of real assertions against the already-built binary:
+sync-before-async `setTimeout` ordering, a real TCP echo over
+`/dev/tcp`, a real HTTP request via `curl`, and a real spawned
+`echo` child process. Everything else in this project's own
+verification history (WebSocket handshakes, MQTT pub/sub, the
+pipe-direction and exit-race `child_process` bugs) was checked by hand
+during development - see "What went wrong along the way" below - and
+isn't reproduced here, to keep this script dependency-free (no Python
+required). It exists so a future change that breaks one of these four
+things fails loudly instead of only being caught by someone noticing
+by hand.
+
 ## The JS bootstrap and built-in modules
 
 `src/prelude.js` (the bootstrap) runs once, in the same `Context`,
@@ -421,3 +439,7 @@ without Node's several thousand lines of JS/C++ wiring on top of it.
       `worker_threads`, `cluster`, `inspector` - all deliberately out of
       scope, see "The JS bootstrap and built-in modules" above and the
       conversation this came from for why
+
+## License
+
+MIT - see [LICENSE](LICENSE).
