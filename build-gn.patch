@@ -1,0 +1,65 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 76391be1666..7062537a385 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -8628,6 +8628,60 @@ v8_executable("v8_hello_world") {
+     ":v8_libplatform",
+     "//build/win:default_exe_manifest",
+   ]
++}
++
++# Not part of upstream V8 - v8-mini-node's own learning-project embedder
++# (~/v8-mini-node/src/main.cc, copied here). Piggybacks on the same
++# v8_executable() toolchain/config wiring as v8_hello_world above rather
++# than a hand-rolled CMake build, since replicating GN's exact
++# custom-libc++ compiler/linker flags (use_custom_libcxx=true -
++# ABI-namespaced std::__Cr:: symbols) outside of GN is fragile - a plain
++# CMake+system-clang build of the same source fails to link against
++# libv8_monolith.a with "missing vtable" errors from exactly that ABI
++# mismatch.
++v8_executable("v8_mini_node") {
++  sources = [ "samples/v8_mini_node.cc" ]
++
++  configs = [ ":internal_config_base" ]
++
++  deps = [
++    ":v8",
++    ":v8_libbase",
++    ":v8_libplatform",
++    "//build/win:default_exe_manifest",
++  ]
++
++  # libuv for the event loop - a plain C library, so unlike linking
++  # against libv8_monolith.a there's no libc++ ABI-namespace concern here.
++  #
++  # NOT Homebrew's prebuilt libuv.a/.dylib: its .o's LC_BUILD_VERSION load
++  # command bakes in this machine's actual OS (macOS 26 - Darwin 25.x),
++  # which lld refuses to link against V8's project-wide
++  # -mmacos-version-min=13.0 target ("has version 26.0.0, which is newer
++  # than target minimum"). Target-level ldflags trying to override
++  # -mmacos-version-min for just this target didn't work either - GN
++  # places invoker ldflags *before* the toolchain config's own flags on
++  # the clang command line, so the global 13.0 still wins (last
++  # occurrence of a repeated flag wins for clang). Simplest fix: build
++  # libuv from source ourselves (~/v8-mini-node/third_party/libuv, cmake
++  # -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0) instead of fighting either the
++  # prebuilt binary's baked-in version or GN's flag ordering.
++  # GNU readline for the REPL's line editing (arrow-key history, Ctrl+A/
++  # Ctrl+E, etc.) - same "plain C library, no libc++ ABI concern" as
++  # libuv above, and hit the exact same "LC_BUILD_VERSION too new" link
++  # error the Homebrew prebuilt libuv did - so built from source here
++  # too (~/v8-mini-node/third_party/readline, plain autotools:
++  # ./configure --disable-shared CFLAGS="-mmacosx-version-min=13.0").
++  include_dirs = [
++    "/Users/qinghuaatbc/v8-mini-node/third_party/libuv/include",
++    "/Users/qinghuaatbc/v8-mini-node/third_party/readline-install/include",
++  ]
++  libs = [
++    "/Users/qinghuaatbc/v8-mini-node/third_party/libuv/build/libuv.a",
++    "/Users/qinghuaatbc/v8-mini-node/third_party/readline-install/lib/libreadline.a",
++    "/Users/qinghuaatbc/v8-mini-node/third_party/readline-install/lib/libhistory.a",
++    "ncurses",  # readline's terminal-capability layer (tputs/tgetent/...) needs this
++  ]
+ 
+   # Need to workaround a link error when using devtoolset
+   # https://bugzilla.redhat.com/show_bug.cgi?id=2268188
