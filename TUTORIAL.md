@@ -89,6 +89,90 @@ v8::Local<v8::Context> context = v8::Context::New(isolate, nullptr, global);
 `loader.js` 也是先拼好 `sandbox` 对象,再 `vm.createContext(sandbox)`,
 顺序完全对应。
 
+### 5. Context 究竟是什么,和 Isolate、C++ 函数绑定的完整链路
+
+前四条概念单独看都不难,但真正容易搞混的是"这几个东西到底是什么关系"。
+这一节把它们串成一条完整的链路。
+
+**Context 不是"数据",是 `globalThis` 本身。** 你在 JS 里天天用的
+`globalThis`(浏览器里是 `window`,Node 里是 `global`),从 C++ 这边看,
+就是 `context->Global()` 拿到的那个真实对象——代码里能直接证实:
+
+```cpp
+fn->Call(context, context->Global(), argc, argv);  // main.cc 的 CallJS
+```
+
+`context->Global()` 拿到的,就是 JS 代码里那个 `globalThis`,不是什么
+藏在 Context 内部的隐藏数据。
+
+**Context 和 Isolate 的绑定是结构性的,不是一个指针字段。** `Context::New(isolate, ...)`
+执行的那一刻,Context 就在这个 `isolate` 的堆上被分配出来——不同
+Isolate 的堆是完全独立、互不重叠的两块内存,所以"这个 Context 属于哪个
+Isolate"根本不需要额外记一笔,它天生就长在那块地基上。反过来,
+`v8::Context` 也提供 `GetIsolate()` 方法可以直接问回去;而
+`Global<Context>` 每次要取出来用都得 `state->context.Get(isolate)`——
+**两头都离不开 isolate**,说明这不是一根可以指错、可以丢失的绳子,是
+诞生时就焊死的归属关系。
+
+**C++ 函数"属于"哪个 Context,靠的也不是一个标签字段,而是对象内部
+的原型链指针。** 每个 Context 造出来的时候,会现造一整套自己专属的
+内置对象(自己的 `Object.prototype`、`Function.prototype`……),我们
+挂上去的函数,其原型链根就指向**这一份**而不是另一个 Context 的那份
+——这也是为什么两个不同 Context 里各自的 `print`,即使背后是同一个
+C++ 函数指针,也是内存里两个不同的 `v8::Function` 对象。
+
+**真实操作顺序**(以本项目 `main()` 为例,34 个 C++ 函数、37 处绑定):
+
+```
+Isolate（一整个独立的 JS 堆 + GC）
+  │
+  ├─① ObjectTemplate（图纸，此刻 Context 还不存在）
+  │    global->Set("print", FunctionTemplate::New(isolate, Print))
+  │    global->Set("_tcpListen", ...)
+  │    ... 共 34 个 C++ 函数，只需要 isolate，不需要 context
+  │
+  ├─② Context::New(isolate, nullptr, global)
+  │    图纸被“焊”进新造的 Context —— 34 个函数从“图纸”
+  │    变成 globalThis 上真实、可调用的属性
+  │
+  ├─③ process.cwd()/process.exit()（Context 已存在，现挂函数的
+  │    唯一真实案例）：FunctionTemplate::New(isolate, ProcessCwd)
+  │    ->GetFunction(context)，再 Set 到 process 对象上
+  │
+  ├─④ state.context.Reset(isolate, context)
+  │    Local 升级成 Global —— 纯粹是内存生命周期管理，
+  │    和“归属哪个 Isolate”无关
+  │
+  ├─⑤ isolate->SetData(0, &state)
+  │    存路标 —— 给以后 libuv 回调用来找回 Context，
+  │    不是 V8 内部机制要求的步骤
+  │
+  ├─⑥ RunScript(...)：同步跑完 prelude.js + 用户脚本
+  │
+  └─⑦ uv_run(&loop, UV_RUN_DEFAULT)：事件循环接管，
+       每次 libuv 回调触发时重新走一遍：
+       loop->data 拿 isolate
+         → isolate->GetData(0) 拿 HostState*
+         → state->context.Get(isolate) 拿 Local<Context>
+         → Isolate::Scope + HandleScope + Context::Scope
+         → CallJS(...) 真正跳回 JS
+```
+
+**三个常见的想当然,对照这条链路逐一订正:**
+
+1. ~~"Context 是绑定 C++ 函数需要的数据"~~——Context 不是数据,是
+   `globalThis` 这个真实对象本身;真正的数据(所有 JS 对象)物理上
+   放在 Isolate 的堆里,Context 决定的是"这份数据算谁的、能被谁的
+   `globalThis` 看见"。
+2. ~~"先造好 Context,再往里加函数"~~——主流程(34 个函数里 32 个)
+   刚好反过来:先在图纸阶段挂好函数,`Context::New` 才把图纸一次性
+   焊入。只有 `process.cwd`/`process.exit` 这 2 个是"Context 已存在、
+   再现挂"的真实反例。
+3. ~~"造完 Context 还要再把它加到 Isolate 上"~~——不需要,`Context::New`
+   一步到位。`state.context.Reset(...)`/`isolate->SetData(...)` 是
+   本项目自己为了"以后在 libuv 回调里找得回 Context"做的记账,不是
+   V8 要求的额外步骤。
+
 ---
 
 ## 第二部分:main.cc 逐段精读
